@@ -1,0 +1,523 @@
+METHOD IF_EX_MB_DOCUMENT_BADI~MB_DOCUMENT_UPDATE.
+
+*---------------------------------------------------------------------*
+* BAdI      : MB_DOCUMENT_BADI
+* Método    : IF_EX_MB_DOCUMENT_BADI~MB_DOCUMENT_UPDATE
+* Contexto  : Executado em UPDATE TASK durante a gravação do documento
+*             de material.
+*
+* Objetivo  : Após MIGO movimento 101, identificar materiais Kardex
+*             através de MARA-BEHVO = Z2/Z3 e gravar fila de
+*             processamento em ZMM_KRD_QUEUE.
+*
+* Fluxo:
+*   1. Abre log SLG1
+*   2. Lê itens da XMSEG
+*   3. Filtra movimento 101
+*   4. Filtra itens com material, PO, centro, depósito, quantidade e UM
+*   5. Lê MARA-BEHVO
+*   6. Só processa BEHVO = Z2 ou Z3
+*   7. Evita duplicidade por MBLNR/MJAHR/ZEILE
+*   8. Grava ZMM_KRD_QUEUE com STATUS = N
+*   9. Salva log SLG1
+*
+* Importante:
+*   - Não fazer COMMIT WORK neste método.
+*   - Não chamar BAPI_GOODSMVT_CREATE neste método.
+*   - Não chamar BAPI_TRANSACTION_COMMIT neste método.
+*   - O processamento pesado será feito pelo job
+*     ZMM_RP_KRD_QUEUE_PROCESS.
+*---------------------------------------------------------------------*
+
+  DATA: LS_MSEG     TYPE MSEG,
+        LS_MARA     TYPE MARA,
+        LS_QUEUE    TYPE ZMM_KRD_QUEUE,
+        LV_QUEUE_ID TYPE ZMM_KRD_QUEUE-QUEUE_ID,
+        LV_DUMMY_ID TYPE ZMM_KRD_QUEUE-QUEUE_ID,
+        LV_MSG      TYPE STRING,
+        LX_ROOT     TYPE REF TO CX_ROOT.
+
+*---------------------------------------------------------------------*
+* Variáveis auxiliares para chamadas do BAL_ADD_TEXT.
+* Evitam erro de compatibilidade com parâmetros IV_V1..IV_V4 TYPE STRING.
+*---------------------------------------------------------------------*
+  DATA: LV1 TYPE STRING,
+        LV2 TYPE STRING,
+        LV3 TYPE STRING,
+        LV4 TYPE STRING.
+
+*---------------------------------------------------------------------*
+* Contadores para resumo final.
+*---------------------------------------------------------------------*
+  DATA: LV_COUNT_READ    TYPE I,
+        LV_COUNT_CREATED TYPE I,
+        LV_COUNT_IGNORED TYPE I,
+        LV_COUNT_ERROR   TYPE I.
+
+*---------------------------------------------------------------------*
+* Proteção global para evitar dump na MIGO por erro da lógica Z.
+*---------------------------------------------------------------------*
+  TRY.
+
+*-------------------------------------------------------------------*
+* Abrir log SLG1.
+*-------------------------------------------------------------------*
+      ME->BAL_OPEN(
+      IV_OBJECT    = 'ZMM_KARDEX'
+      IV_SUBOBJECT = 'RECEPTION'
+      IV_EXTNUMBER = 'MB_DOCUMENT_UPDATE' ).
+
+      CLEAR: LV1, LV2, LV3, LV4.
+      LV1 = SY-UNAME.
+      LV2 = SY-DATUM.
+      LV3 = SY-UZEIT.
+
+      ME->BAL_ADD_TEXT(
+      IV_MSGTY = 'I'
+      IV_TEXT  = 'Início MB_DOCUMENT_UPDATE Kardex'
+      IV_V1    = LV1
+      IV_V2    = LV2
+      IV_V3    = LV3 ).
+
+*-------------------------------------------------------------------*
+* Se não houver itens, não existe nada para processar.
+*-------------------------------------------------------------------*
+      IF XMSEG[] IS INITIAL.
+
+        CLEAR: LV1, LV2, LV3, LV4.
+        LV1 = 'Nada a processar'.
+
+        ME->BAL_ADD_TEXT(
+        IV_MSGTY = 'W'
+        IV_TEXT  = 'XMSEG vazia'
+        IV_V1    = LV1 ).
+
+        ME->BAL_SAVE( ).
+        RETURN.
+      ENDIF.
+*-------------------------------------------------------------------*
+* Processar itens do documento de material.
+*-------------------------------------------------------------------*
+      LOOP AT XMSEG INTO LS_MSEG.
+
+        ADD 1 TO LV_COUNT_READ.
+
+        CLEAR: LS_MARA,
+        LS_QUEUE,
+        LV_QUEUE_ID,
+        LV_DUMMY_ID,
+        LV_MSG,
+        LV1,
+        LV2,
+        LV3,
+        LV4.
+
+*-----------------------------------------------------------------*
+* Log do item analisado.
+*-----------------------------------------------------------------*
+        LV1 = LS_MSEG-MATNR.
+        LV2 = LS_MSEG-BWART.
+        LV3 = LS_MSEG-MBLNR.
+        LV4 = LS_MSEG-ZEILE.
+
+        ME->BAL_ADD_TEXT(
+        IV_MSGTY = 'I'
+        IV_TEXT  = 'Analisar item XMSEG'
+        IV_V1    = LV1
+        IV_V2    = LV2
+        IV_V3    = LV3
+        IV_V4    = LV4 ).
+
+*-----------------------------------------------------------------*
+* Validação : apenas movimento 101.
+*-----------------------------------------------------------------*
+        IF LS_MSEG-BWART <> '101'.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-BWART.
+          LV3 = LS_MSEG-MBLNR.
+          LV4 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'I'
+          IV_TEXT  = 'Ignorado: movimento diferente de 101'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3
+          IV_V4    = LV4 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Validação material obrigatório.
+*-----------------------------------------------------------------*
+        IF LS_MSEG-MATNR IS INITIAL.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MBLNR.
+          LV2 = LS_MSEG-MJAHR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'W'
+          IV_TEXT  = 'Ignorado: material vazio'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Validação apenas entradas originadas de Pedido de Compra.
+*-----------------------------------------------------------------*
+        IF LS_MSEG-EBELN IS INITIAL.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'I'
+          IV_TEXT  = 'Ignorado: item sem PO'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Validação centro obrigatório.
+*-----------------------------------------------------------------*
+        IF LS_MSEG-WERKS IS INITIAL.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'W'
+          IV_TEXT  = 'Ignorado: centro vazio'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Validação depósito origem obrigatório.
+*-----------------------------------------------------------------*
+        IF LS_MSEG-LGORT IS INITIAL.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'W'
+          IV_TEXT  = 'Ignorado: depósito vazio'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+
+*-----------------------------------------------------------------*
+* Validação quantidade obrigatória.
+*-----------------------------------------------------------------*
+        IF LS_MSEG-MENGE IS INITIAL.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'W'
+          IV_TEXT  = 'Ignorado: quantidade vazia'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Validaçãounidade obrigatória.
+*-----------------------------------------------------------------*
+        IF LS_MSEG-MEINS IS INITIAL.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'W'
+          IV_TEXT  = 'Ignorado: unidade vazia'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Ler MARA para validar se o material pertence ao fluxo Kardex.
+* BEHVO:
+*   Z2 = Kardex
+*   Z3 = Kardex
+*-----------------------------------------------------------------*
+        SELECT SINGLE MATNR BEHVO
+        FROM MARA
+        INTO CORRESPONDING FIELDS OF LS_MARA
+        WHERE MATNR = LS_MSEG-MATNR.
+
+        IF SY-SUBRC <> 0.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'W'
+          IV_TEXT  = 'Ignorado: material não encontrado na MARA'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Validação principal:
+* Apenas materiais Kardex: BEHVO = Z2 ou Z3.
+*-----------------------------------------------------------------*
+        IF NOT ( LS_MARA-BEHVO = 'Z2' OR LS_MARA-BEHVO = 'Z3' ).
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MARA-BEHVO.
+          LV3 = LS_MSEG-MBLNR.
+          LV4 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'I'
+          IV_TEXT  = 'Ignorado: material não Kardex'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3
+          IV_V4    = LV4 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Evitar duplicidade.
+*
+* A mesma linha do documento 101 não deve gerar mais de uma fila.
+* Chave lógica:
+*   MBLNR + MJAHR + ZEILE
+*-----------------------------------------------------------------*
+        SELECT SINGLE QUEUE_ID
+        FROM ZMM_KRD_QUEUE
+        INTO LV_DUMMY_ID
+        WHERE MBLNR = LS_MSEG-MBLNR
+        AND MJAHR = LS_MSEG-MJAHR
+        AND ZEILE = LS_MSEG-ZEILE.
+
+        IF SY-SUBRC = 0.
+
+          ADD 1 TO LV_COUNT_IGNORED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MBLNR.
+          LV2 = LS_MSEG-MJAHR.
+          LV3 = LS_MSEG-ZEILE.
+          LV4 = LS_MSEG-MATNR.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'I'
+          IV_TEXT  = 'Ignorado: fila já existe'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3
+          IV_V4    = LV4 ).
+
+          CONTINUE.
+        ENDIF.
+
+*-----------------------------------------------------------------*
+* Gerar ID técnico da fila.
+*
+* Se QUEUE_ID não for RAW16/SYSUUID_X16, substituir por number range.
+*-----------------------------------------------------------------*
+        CLEAR LV_QUEUE_ID.
+
+        CALL FUNCTION 'GUID_CREATE'
+          IMPORTING
+            EV_GUID_16 = LV_QUEUE_ID
+          EXCEPTIONS
+            OTHERS     = 1.
+
+        IF SY-SUBRC <> 0 OR LV_QUEUE_ID IS INITIAL.
+
+          ADD 1 TO LV_COUNT_ERROR.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'E'
+          IV_TEXT  = 'Erro ao gerar GUID da fila'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3 ).
+
+          CONTINUE.
+        ENDIF.
+*-----------------------------------------------------------------*
+* Montar registo da fila Kardex.
+*-----------------------------------------------------------------*
+        CLEAR LS_QUEUE.
+
+        LS_QUEUE-QUEUE_ID   = LV_QUEUE_ID.
+
+        LS_QUEUE-MBLNR      = LS_MSEG-MBLNR.
+        LS_QUEUE-MJAHR      = LS_MSEG-MJAHR.
+        LS_QUEUE-ZEILE      = LS_MSEG-ZEILE.
+
+        LS_QUEUE-MATNR      = LS_MSEG-MATNR.
+        LS_QUEUE-WERKS      = LS_MSEG-WERKS.
+        LS_QUEUE-LGORT_ORIG = LS_MSEG-LGORT.
+        LS_QUEUE-CHARG      = LS_MSEG-CHARG.
+
+        LS_QUEUE-MENGE      = LS_MSEG-MENGE.
+        LS_QUEUE-MEINS      = LS_MSEG-MEINS.
+
+        LS_QUEUE-EBELN      = LS_MSEG-EBELN.
+        LS_QUEUE-EBELP      = LS_MSEG-EBELP.
+
+        LS_QUEUE-BEHVO      = LS_MARA-BEHVO.
+
+        LS_QUEUE-STATUS     = 'N'.
+        LS_QUEUE-MESSAGE    = 'Pendente de processamento Kardex'.
+
+        LS_QUEUE-CREATED_ON = SY-DATUM.
+        LS_QUEUE-CREATED_AT = SY-UZEIT.
+        LS_QUEUE-CREATED_BY = SY-UNAME.
+*-----------------------------------------------------------------*
+* Inserir fila Kardex.
+* A gravação acompanha o ciclo normal da MIGO/update task.
+*-----------------------------------------------------------------*
+        INSERT ZMM_KRD_QUEUE FROM LS_QUEUE.
+
+        IF SY-SUBRC = 0.
+
+          ADD 1 TO LV_COUNT_CREATED.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-MJAHR.
+          LV4 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'S'
+          IV_TEXT  = 'Fila Kardex criada'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3
+          IV_V4    = LV4 ).
+
+        ELSE.
+
+          ADD 1 TO LV_COUNT_ERROR.
+
+          CLEAR: LV1, LV2, LV3, LV4.
+          LV1 = LS_MSEG-MATNR.
+          LV2 = LS_MSEG-MBLNR.
+          LV3 = LS_MSEG-MJAHR.
+          LV4 = LS_MSEG-ZEILE.
+
+          ME->BAL_ADD_TEXT(
+          IV_MSGTY = 'E'
+          IV_TEXT  = 'Erro ao inserir fila Kardex'
+          IV_V1    = LV1
+          IV_V2    = LV2
+          IV_V3    = LV3
+          IV_V4    = LV4 ).
+
+          CONTINUE.
+        ENDIF.
+      ENDLOOP.
+*-------------------------------------------------------------------*
+* Log resumo final.
+*-------------------------------------------------------------------*
+      CLEAR: LV1, LV2, LV3, LV4.
+      LV1 = LV_COUNT_READ.
+      LV2 = LV_COUNT_CREATED.
+      LV3 = LV_COUNT_IGNORED.
+      LV4 = LV_COUNT_ERROR.
+
+      ME->BAL_ADD_TEXT(
+      IV_MSGTY = 'I'
+      IV_TEXT  = 'Resumo Kardex lidos/criados/ignorados/erros'
+      IV_V1    = LV1
+      IV_V2    = LV2
+      IV_V3    = LV3
+      IV_V4    = LV4 ).
+
+      CLEAR: LV1, LV2, LV3, LV4.
+      LV1 = SY-UNAME.
+      LV2 = SY-DATUM.
+      LV3 = SY-UZEIT.
+
+      ME->BAL_ADD_TEXT(
+      IV_MSGTY = 'I'
+      IV_TEXT  = 'Fim MB_DOCUMENT_UPDATE Kardex'
+      IV_V1    = LV1
+      IV_V2    = LV2
+      IV_V3    = LV3 ).
+*-------------------------------------------------------------------*
+* Salvar log.
+*-------------------------------------------------------------------*
+      ME->BAL_SAVE( ).
+*---------------------------------------------------------------------*
+* Tratamento genérico de exceções.
+*---------------------------------------------------------------------*
+    CATCH CX_ROOT INTO LX_ROOT.
+      LV_MSG = LX_ROOT->GET_TEXT( ).
+
+      CLEAR: LV1, LV2, LV3, LV4.
+      LV1 = LV_MSG.
+
+      ME->BAL_ADD_TEXT(
+      IV_MSGTY = 'E'
+      IV_TEXT  = 'Erro geral em MB_DOCUMENT_UPDATE Kardex'
+      IV_V1    = LV1 ).
+
+      ME->BAL_SAVE( ).
+  ENDTRY.
+
+ENDMETHOD.

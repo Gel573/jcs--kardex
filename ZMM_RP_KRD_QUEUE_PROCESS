@@ -1,0 +1,301 @@
+REPORT ZMM_RP_KRD_QUEUE_PROCESS.
+
+*---------------------------------------------------------------------*
+* Programa : ZMM_RP_KRD_QUEUE_PROCESS
+* Objetivo : Processar a fila Kardex após MIGO 101
+*
+* Fluxo:
+*   1. Lê registos pendentes da tabela ZMM_KRD_QUEUE
+*   2. Monta a tabela esperada pela classe ZCL_MM_STORAGE_PROC
+*   3. Chama o método EXEC_PLAN_NEC_AFTER_RECEPTION
+*   4. Atualiza a fila com sucesso ou erro
+*   5. Gera spool final para análise do job
+*
+* Observação:
+*   - Este programa deve ser executado em background via SM36.
+*   - A BAdI MB_DOCUMENT_BADI apenas grava a fila.
+*   - O processamento pesado fica neste report/job.
+*---------------------------------------------------------------------*
+
+TABLES: ZMM_KRD_QUEUE.
+
+*---------------------------------------------------------------------*
+* Tela de seleção
+*---------------------------------------------------------------------*
+SELECT-OPTIONS:
+S_ERDAT FOR ZMM_KRD_QUEUE-CREATED_ON,
+S_MATNR FOR ZMM_KRD_QUEUE-MATNR,
+S_WERKS FOR ZMM_KRD_QUEUE-WERKS.
+
+PARAMETERS:
+  P_MAX  TYPE I DEFAULT 100,
+  P_REPR AS CHECKBOX DEFAULT SPACE,
+  P_TEST AS CHECKBOX DEFAULT SPACE.
+
+*---------------------------------------------------------------------*
+* Tipos e dados globais
+*---------------------------------------------------------------------*
+DATA:
+  GT_QUEUE TYPE STANDARD TABLE OF ZMM_KRD_QUEUE,
+  GS_QUEUE TYPE ZMM_KRD_QUEUE.
+
+DATA:
+  GV_TOTAL_SELECTED TYPE I,
+  GV_TOTAL_SUCCESS  TYPE I,
+  GV_TOTAL_ERROR    TYPE I,
+  GV_TOTAL_IGNORED  TYPE I.
+
+*---------------------------------------------------------------------*
+* START-OF-SELECTION
+*---------------------------------------------------------------------*
+START-OF-SELECTION.
+  PERFORM SELECT_QUEUE.
+  PERFORM PROCESS_QUEUE.
+  PERFORM WRITE_SPOOL.
+
+*---------------------------------------------------------------------*
+* FORM SELECT_QUEUE
+*---------------------------------------------------------------------*
+* Seleciona os registos pendentes da fila Kardex.
+*
+* P_REPR vazio:
+*   - Processa apenas STATUS = 'N'
+*
+* P_REPR marcado:
+*   - Processa STATUS = 'N', 'R' e 'E'
+*---------------------------------------------------------------------*
+FORM SELECT_QUEUE.
+
+  CLEAR:
+  GT_QUEUE,
+  GV_TOTAL_SELECTED,
+  GV_TOTAL_SUCCESS,
+  GV_TOTAL_ERROR,
+  GV_TOTAL_IGNORED.
+
+  IF P_MAX IS INITIAL.
+    P_MAX = 100.
+  ENDIF.
+
+  IF P_REPR = 'X'.
+
+    SELECT *
+    FROM ZMM_KRD_QUEUE
+    INTO TABLE GT_QUEUE
+    UP TO P_MAX ROWS
+    WHERE CREATED_ON IN S_ERDAT
+    AND MATNR      IN S_MATNR
+    AND WERKS      IN S_WERKS
+    AND ( STATUS = 'N'
+    OR STATUS = 'R'
+    OR STATUS = 'E' )
+    ORDER BY CREATED_ON CREATED_AT.
+
+  ELSE.
+
+    SELECT *
+    FROM ZMM_KRD_QUEUE
+    INTO TABLE GT_QUEUE
+    UP TO P_MAX ROWS
+    WHERE CREATED_ON IN S_ERDAT
+    AND MATNR      IN S_MATNR
+    AND WERKS      IN S_WERKS
+    AND STATUS     = 'N'
+    ORDER BY CREATED_ON CREATED_AT.
+
+  ENDIF.
+
+  DESCRIBE TABLE GT_QUEUE LINES GV_TOTAL_SELECTED.
+
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* FORM PROCESS_QUEUE
+*---------------------------------------------------------------------*
+* Processa cada registo da fila.
+*
+* Importante:
+*   - Não executar este processamento dentro da update task da MIGO.
+*   - O COMMIT fica controlado aqui, no job.
+*   - MOVE-CORRESPONDING evita erro quando a estrutura de destino
+*     não possui todos os campos da tabela de fila.
+*---------------------------------------------------------------------*
+FORM PROCESS_QUEUE.
+
+  DATA:
+    LR_PROC    TYPE REF TO ZCL_MM_STORAGE_PROC,
+    LX_PROC    TYPE REF TO ZCX_MM_STORAGE_PROC,
+    LX_ROOT    TYPE REF TO CX_ROOT,
+    LT_STORAGE TYPE ZMM_STORAGE_PROC_STRUCT_TT,
+    LS_STORAGE TYPE ZMM_STORAGE_PROC_STRUCT,
+    LV_MSG     TYPE STRING,
+    LV_MSG255  TYPE CHAR255.
+
+  IF GT_QUEUE IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  CREATE OBJECT LR_PROC.
+
+  LOOP AT GT_QUEUE INTO GS_QUEUE.
+
+    CLEAR:
+    LT_STORAGE,
+    LS_STORAGE,
+    LV_MSG,
+    LV_MSG255.
+
+    TRY.
+        "-------------------------------------------------------------"
+        " Monta a estrutura de entrada para a classe.
+        "
+        " Atenção:
+        " Usamos MOVE-CORRESPONDING porque a estrutura
+        " ZMM_STORAGE_PROC_STRUCT pode não ter campos como ZEILE,
+        " MENGE, etc.
+        "
+        " Apenas os campos com o mesmo nome serão movidos.
+        "-------------------------------------------------------------"
+        MOVE-CORRESPONDING GS_QUEUE TO LS_STORAGE.
+        APPEND LS_STORAGE TO LT_STORAGE.
+        "-------------------------------------------------------------"
+        " Modo teste:
+        " Não chama a classe e não atualiza a fila no banco.
+        " Apenas simula no spool.
+        "-------------------------------------------------------------"
+        IF P_TEST IS INITIAL.
+          " Chamada posicional, compatível com a assinatura vista na SE24.
+          " Se o método tiver parâmetro nomeado obrigatório, ajustar aqui.
+          LR_PROC->EXEC_PLAN_NEC_AFTER_RECEPTION( LT_STORAGE ).
+        ENDIF.
+        "-------------------------------------------------------------"
+        " Sucesso
+        "-------------------------------------------------------------"
+        GS_QUEUE-STATUS       = 'P'.
+        GS_QUEUE-MESSAGE      = 'Processado com sucesso'.
+        GS_QUEUE-PROCESSED_ON = SY-DATUM.
+        GS_QUEUE-PROCESSED_AT = SY-UZEIT.
+        GS_QUEUE-PROCESSED_BY = SY-UNAME.
+        GV_TOTAL_SUCCESS = GV_TOTAL_SUCCESS + 1.
+
+      CATCH ZCX_MM_STORAGE_PROC INTO LX_PROC.
+        "-------------------------------------------------------------"
+        " Erro controlado da classe Z
+        "-------------------------------------------------------------"
+        LV_MSG = LX_PROC->GET_TEXT( ).
+        LV_MSG255 = LV_MSG.
+
+        GS_QUEUE-STATUS       = 'E'.
+        GS_QUEUE-MESSAGE      = LV_MSG255.
+        GS_QUEUE-PROCESSED_ON = SY-DATUM.
+        GS_QUEUE-PROCESSED_AT = SY-UZEIT.
+        GS_QUEUE-PROCESSED_BY = SY-UNAME.
+        GV_TOTAL_ERROR = GV_TOTAL_ERROR + 1.
+
+      CATCH CX_ROOT INTO LX_ROOT.
+        "-------------------------------------------------------------"
+        " Erro genérico para evitar dump no job
+        "-------------------------------------------------------------"
+        LV_MSG = LX_ROOT->GET_TEXT( ).
+        LV_MSG255 = LV_MSG.
+
+        GS_QUEUE-STATUS       = 'E'.
+        GS_QUEUE-MESSAGE      = LV_MSG255.
+        GS_QUEUE-PROCESSED_ON = SY-DATUM.
+        GS_QUEUE-PROCESSED_AT = SY-UZEIT.
+        GS_QUEUE-PROCESSED_BY = SY-UNAME.
+
+        GV_TOTAL_ERROR = GV_TOTAL_ERROR + 1.
+
+    ENDTRY.
+    "---------------------------------------------------------------"
+    " Atualiza a fila apenas em execução real.
+    " Em modo teste, não grava alterações.
+    "---------------------------------------------------------------"
+    IF P_TEST IS INITIAL.
+      MODIFY ZMM_KRD_QUEUE FROM GS_QUEUE.
+      IF SY-SUBRC = 0.
+        COMMIT WORK AND WAIT.
+      ELSE.
+        ROLLBACK WORK.
+        GV_TOTAL_ERROR = GV_TOTAL_ERROR + 1.
+      ENDIF.
+    ENDIF.
+    " Atualiza tabela interna para refletir o status no spool
+    MODIFY GT_QUEUE FROM GS_QUEUE.
+  ENDLOOP.
+
+ENDFORM.
+
+*---------------------------------------------------------------------*
+* FORM WRITE_SPOOL
+*---------------------------------------------------------------------*
+* Gera log simples no spool do job.
+*---------------------------------------------------------------------*
+FORM WRITE_SPOOL.
+
+  DATA:
+        LV_MODE TYPE CHAR20.
+
+  IF P_TEST = 'X'.
+    LV_MODE = 'TESTE'.
+  ELSE.
+    LV_MODE = 'EXECUCAO REAL'.
+  ENDIF.
+
+  SKIP.
+  WRITE: / '============================================================'.
+  WRITE: / 'Kardex - Processamento da fila de necessidades de arrumacao'.
+  WRITE: / '============================================================'.
+  SKIP.
+
+  WRITE: / 'Programa      :', SY-REPID.
+  WRITE: / 'Modo          :', LV_MODE.
+  WRITE: / 'Data          :', SY-DATUM.
+  WRITE: / 'Hora          :', SY-UZEIT.
+  WRITE: / 'Utilizador    :', SY-UNAME.
+  SKIP.
+
+  WRITE: / 'Total selecionado :', GV_TOTAL_SELECTED.
+  WRITE: / 'Processados OK    :', GV_TOTAL_SUCCESS.
+  WRITE: / 'Com erro          :', GV_TOTAL_ERROR.
+  WRITE: / 'Ignorados         :', GV_TOTAL_IGNORED.
+  SKIP.
+
+  IF GT_QUEUE IS INITIAL.
+    WRITE: / 'Nenhum registo encontrado para processamento.'.
+    RETURN.
+  ENDIF.
+
+  WRITE: / 'Detalhe dos registos processados:'.
+  ULINE.
+
+  WRITE: / 'Doc.101',
+  15 'Ano',
+  22 'Item',
+  30 'Material',
+  52 'Centro',
+  62 'Dep.',
+  72 'Qtd.',
+  85 'UM',
+  90 'St.',
+  95 'Mensagem'.
+
+  ULINE.
+
+  LOOP AT GT_QUEUE INTO GS_QUEUE.
+
+    WRITE: / GS_QUEUE-MBLNR,
+    15 GS_QUEUE-MJAHR,
+    22 GS_QUEUE-ZEILE,
+    30 GS_QUEUE-MATNR,
+    52 GS_QUEUE-WERKS,
+    62 GS_QUEUE-LGORT_ORIG,
+    72 GS_QUEUE-MENGE,
+    85 GS_QUEUE-MEINS,
+    90 GS_QUEUE-STATUS,
+    95 GS_QUEUE-MESSAGE.
+
+  ENDLOOP.
+  ULINE.
+ENDFORM.
